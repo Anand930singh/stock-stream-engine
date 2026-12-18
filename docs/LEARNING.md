@@ -28,6 +28,8 @@ My notes from building this project: concepts, decisions, and interview Q&A, wri
 23. [Weighted Random Selection (Symbol Weights)](#23-weighted-random-selection-symbol-weights)
 24. [Tick vs Weight, and Simulator vs Real Market](#24-tick-vs-weight-and-simulator-vs-real-market)
 25. [How Prices Move: Order Book, Spread, Demand and Supply](#25-how-prices-move-order-book-spread-demand-and-supply)
+26. [generator.py Part 1: Dataclass, Rounding, Random Walk](#26-generatorpy-part-1-dataclass-rounding-random-walk)
+27. [generator.py Flow Charts and Variables](#27-generatorpy-flow-charts-and-variables)
 
 ---
 
@@ -982,3 +984,231 @@ A: Order flow. Aggressive buyers consume the sell side of the order book and pus
 
 **Q: What is the bid-ask spread?**
 A: The gap between the highest buy price (bid) and the lowest sell price (ask). Busy stocks like RELIANCE have tight spreads; quiet stocks have wider ones.
+
+---
+
+## 26. generator.py Part 1: Dataclass, Rounding, Random Walk
+**Learned on:** 2026-12-18 · **Phase:** 1 (Simulator code)
+
+### Python concepts used
+| Concept | Example | Meaning |
+|---|---|---|
+| `@dataclass` | `@dataclass class Stock:` | Auto-creates `__init__`, `__repr__` and `__eq__` for data classes |
+| Decorator (`@...`) | `@dataclass` | Adds behaviour to the class or function below it |
+| Type hints | `symbol: str`, `-> float` | Tell readers and editors the expected types |
+| Default fields last | `seq: int = 0` after `weight` | Fields with defaults must come after fields without |
+| `__post_init__` | sets `ref_price = price` | Runs automatically right after a dataclass object is created |
+| Constants in CAPS | `TICK_SIZE = 0.05` | Values that shouldn't change; all rules in one place |
+| Slicing | `NIFTY_STOCKS[:n]` | First n items (no error if n > length) |
+| Unpacking | `for symbol, price, weight in ...` | Split a tuple into variables |
+| f-string padding | `f"SYM{i:04d}"` | 1 → `SYM0001` |
+| Own RNG with seed | `random.Random(42)` | Same "random" numbers every run, for fair benchmarks |
+| `__init__.py` | empty file in `simulator/` | Makes the folder a package, so `from simulator.generator import ...` works |
+
+### Rounding to ₹0.05, and floating-point error
+```python
+steps = round(price / 0.05)      # 1520.0731 / 0.05 = 30401.46 → 30401
+round(steps * 0.05, 2)           # 30401 × 0.05 = 1520.05
+```
+Why the extra `round(..., 2)`: `30402 * 0.05 = 1520.1000000000001`, because 0.05 can't be stored exactly in binary.
+
+### Random walk
+```python
+change_pct = rng.uniform(-0.001, 0.001)        # -0.1% ... +0.1%
+new_price  = price * (1 + change_pct)          # % move, same for ₹400 or ₹15,000 stocks
+new_price  = max(low, min(high, new_price))    # clamp into the ±10% band
+price      = round_to_tick(new_price)          # valid ₹0.05 step
+```
+My real output (INFY from 1500, seed 42, 10 ticks):
+`[1500.4, 1498.95, 1498.3, 1497.45, 1498.15, 1498.7, 1499.9, 1498.65, 1498.4, 1497.0]`
+Small steps, all multiples of ₹0.05 ✓
+
+### Bugs I made (and what they would cause)
+| Bug | Error it would cause |
+|---|---|
+| Forgot `@dataclass` | `TypeError: Stock() takes no arguments` |
+| Forgot `return stocks` | The function returns `None` → `'NoneType' object is not subscriptable` |
+| Typo `rount_to_tick` | `NameError: name 'round_to_tick' is not defined` |
+
+### Interview Q&A
+**Q: Why not use float for money?**
+A: Floating-point error (`0.1 + 0.2 = 0.30000000000000004`). Real systems use `Decimal`, or store paise as integers. In databases, use the `DECIMAL` type.
+
+**Q: What is a random walk?**
+A: Each value = previous value + a small random step. A geometric random walk multiplies by (1 + random %), so the price stays positive and moves proportionally.
+
+**Q: Why use a seeded RNG in a simulator?**
+A: Reproducibility. The same input on every run makes benchmarks comparable and bugs repeatable.
+
+---
+
+## 27. generator.py Flow Charts and Variables
+**Learned on:** 2026-12-18 · **Phase:** 1 (Simulator code)
+A visual map of `simulator/generator.py`: how the functions connect, what each one does inside, and what every variable means.
+
+### A. Big picture: how the functions connect
+```
+                 (once, at startup)
+main.py ──→ build_stocks(num_symbols, rng) ──→ list[Stock]
+                                                   │
+                 weights = [s.weight for s in stocks]   (built once)
+                                                   │
+        ┌──────────────── (repeat for every tick) ─┘
+        ▼
+  pick_stock(stocks, weights, rng) ──→ one Stock (e.g. RELIANCE)
+        │
+        ▼
+  make_tick(stock, rng)
+        │   ├── stock.seq += 1
+        │   ├── next_price(stock, rng)
+        │   │       └── round_to_tick(new_price)
+        │   ├── pick volume (VOLUME_SIZES / VOLUME_WEIGHTS)
+        │   └── timestamps (now_ms)
+        ▼
+     tick (dict)
+        │
+        ▼
+  apply_chaos(tick, rng, late_pct, dup_pct) ──→ [tick] or [tick, copy]
+        │
+        ▼
+  producer.py ──→ Kafka topic "ticks" (key = symbol)
+```
+
+### B. Each function, step by step
+
+**1) `build_stocks(num_symbols, rng) → list[Stock]`** (runs once)
+```
+start: stocks = []
+   │
+   ├─→ for each (symbol, price, weight) in NIFTY_STOCKS[:num_symbols]
+   │        └─→ stocks.append(Stock(...))          # real NIFTY stocks
+   │
+   ├─→ fake_needed = num_symbols - len(stocks)
+   │
+   ├─→ for i in 1..fake_needed
+   │        ├─→ price = whole-rupee random 100..3000
+   │        └─→ stocks.append(Stock("SYM0001", price, 0.5))   # fake stocks
+   │
+   └─→ return stocks
+```
+Example: `build_stocks(17)` → 15 NIFTY + SYM0001, SYM0002
+
+**2) `Stock.__post_init__()`** (runs automatically when a Stock is created)
+```
+Stock(...) created
+   │
+   ▼
+ref_price == 0.0 ? ──yes──→ ref_price = price
+   │ no
+   ▼
+ keep ref_price
+```
+
+**3) `pick_stock(stocks, weights, rng) → Stock`** (every tick)
+```
+stocks + weights ──→ rng.choices(..., k=1) ──→ [Stock] ──[0]──→ Stock
+                     (lottery: higher weight = more tickets)
+```
+
+**4) `next_price(stock, rng) → float`** (every tick)
+```
+stock.price (e.g. 1500.00)
+   │
+   ▼
+change_pct = random -0.1% .. +0.1%
+   │
+   ▼
+new_price = price × (1 + change_pct)                  e.g. 1500.62
+   │
+   ▼
+clamp: low = ref×0.90, high = ref×1.10
+new_price = max(low, min(high, new_price))           stays in 1350..1650
+   │
+   ▼
+round_to_tick(new_price)                              e.g. 1500.60
+   │
+   ▼
+stock.price = result  ──→ return result
+```
+
+**5) `round_to_tick(price) → float`**
+```
+1520.0731 ──÷ 0.05──→ 30401.46 ──round──→ 30401 ──× 0.05──→ 1520.05 ──round(,2)──→ 1520.05
+```
+
+**6) `make_tick(stock, rng) → dict`** (every tick)
+```
+stock
+  │
+  ├─→ stock.seq += 1                     → 42
+  ├─→ price  = next_price(stock, rng)    → 1520.55
+  ├─→ volume = weighted pick of sizes    → 100
+  ├─→ now_ms = time.time_ns() // 1e6     → 1766040000123
+  │
+  ▼
+{ tick_id: "INFY-000042", symbol, price, volume, exchange_ts: now_ms, ingest_ts: now_ms }
+```
+
+**7) `apply_chaos(tick, rng, late_pct, dup_pct) → list[dict]`** (every tick)
+```
+tick
+  │
+  ▼
+rng.random() < late_pct/100 ? ──yes──→ exchange_ts -= random 1000..30000 ms   (late tick)
+  │ no / after
+  ▼
+rng.random() < dup_pct/100 ? ──yes──→ return [tick, dict(tick)]   (duplicate, same tick_id)
+  │ no
+  ▼
+return [tick]
+```
+
+### C. Variables
+
+**Constants (top of file)**
+| Name | Value | Meaning |
+|---|---|---|
+| `TICK_SIZE` | 0.05 | Prices move in ₹0.05 steps |
+| `MAX_MOVE_PCT` | 0.001 | Max move per tick (0.1%) |
+| `BAND_PCT` | 0.10 | Price stays within ±10% of `ref_price` |
+| `VOLUME_SIZES` | [1, 10, 50, 100, 500, 1000, 5000] | Possible trade sizes (shares) |
+| `VOLUME_WEIGHTS` | [30, 25, 20, 12, 8, 4, 1] | How common each size is (small = common) |
+| `LATE_MIN_MS` / `LATE_MAX_MS` | 1,000 / 30,000 | How late a late tick is (1–30 sec) |
+| `NIFTY_STOCKS` | list of (symbol, price, weight) | Real stocks with rough starting prices |
+
+**`Stock` fields**
+| Field | Example | Changes? | Meaning |
+|---|---|---|---|
+| `symbol` | "INFY" | No | Stock name |
+| `price` | 1520.55 | Every tick | Current price |
+| `weight` | 6 | No | How busy (lottery tickets) |
+| `seq` | 42 | Every tick | Trade counter, used in `tick_id` |
+| `ref_price` | 1500.0 | No | Start price; base for the ±10% band |
+
+**Function inputs and local variables**
+| Function | Variable | Meaning |
+|---|---|---|
+| (many) | `rng` | Our seeded random generator (`random.Random(seed)`) |
+| `build_stocks` | `num_symbols` | How many stocks to create |
+| `build_stocks` | `stocks` | The list being built |
+| `build_stocks` | `fake_needed` | How many fake SYM stocks to add |
+| `pick_stock` | `weights` | Weight list, built once outside, for speed |
+| `next_price` | `change_pct` | Random % move for this tick |
+| `next_price` | `new_price` | Price before clamping and rounding |
+| `next_price` | `low`, `high` | Band limits |
+| `round_to_tick` | `steps` | Number of ₹0.05 steps |
+| `make_tick` | `volume` | Shares in this trade |
+| `make_tick` | `now_ms` | Current time in milliseconds |
+| `apply_chaos` | `late_pct`, `dup_pct` | % of ticks to make late or duplicated |
+| `apply_chaos` | `delay_ms` | How far back to move `exchange_ts` |
+
+### D. The tick (output)
+| Key | Example | Meaning |
+|---|---|---|
+| `tick_id` | "INFY-000042" | `symbol` + `seq`; the same ID for a duplicate |
+| `symbol` | "INFY" | Stock; also the Kafka key |
+| `price` | 1520.55 | Trade price (₹0.05 step) |
+| `volume` | 100 | Shares traded |
+| `exchange_ts` | 1766040000123 | When the trade happened (event time, ms) |
+| `ingest_ts` | 1766040000123 | When we sent it (processing time, ms) |
+A late tick has `exchange_ts < ingest_ts`.
