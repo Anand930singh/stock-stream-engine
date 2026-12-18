@@ -1,0 +1,54 @@
+# docker-compose.yml
+# Starts the local infrastructure: Kafka (event log), StarRocks (database), Redis (cache)
+
+services:                                 # Every container we want, listed by name
+
+  # ───────────── Kafka: holds incoming ticks in order ─────────────
+  kafka:
+    image: apache/kafka:3.9.0             # Which image to use (name:version)
+    container_name: kafka                 # Fixed name, so commands are easier (docker logs kafka)
+    ports:
+      - "9092:9092"                       # "MAC_PORT:CONTAINER_PORT"
+    environment:                          # Settings passed into the container
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller      # KRaft mode: Kafka manages itself, no ZooKeeper
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1   # Only 1 broker, so only 1 copy is possible
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data         # Where Kafka stores messages inside the container
+    volumes:
+      - kafka-data:/var/lib/kafka/data            # "VOLUME_NAME:PATH_INSIDE_CONTAINER"
+
+  # ───────────── StarRocks: fast analytics database ─────────────
+  starrocks:
+    image: starrocks/allin1-ubuntu:3.3.5  # "all-in-one" = frontend + backend in one container (local dev only)
+    container_name: starrocks
+    ports:
+      - "9030:9030"                       # SQL queries (MySQL-compatible)
+      - "8030:8030"                       # Web UI: open http://localhost:8030
+      - "8040:8040"                       # Data loading (Stream Load)
+    volumes:
+      - starrocks-fe:/data/deploy/starrocks/fe/meta     # Table definitions (metadata)
+      - starrocks-be:/data/deploy/starrocks/be/storage  # Actual table data
+
+  # ───────────── Redis: in-memory cache for latest prices ─────────────
+  redis:
+    image: redis:7.4
+    container_name: redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+
+# Named volumes: Docker creates and manages these storage areas for us
+volumes:
+  kafka-data:
+  starrocks-fe:
+  starrocks-be:
+  redis-data:
